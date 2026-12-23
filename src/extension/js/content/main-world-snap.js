@@ -2199,12 +2199,210 @@
     }, 10);
   }
 
+  // ===== Shift + '-' / '=' : Fine LiDAR point size (0.25px steps) + subtle neon brightness lift =====
+  var PC_BRIGHTNESS_KEY = "fc_pc_brightness_v3";
+  var pcBrightnessLevel = 1.0; // acts as fine point size (0.50 -> 3.00, step 0.25) + gentle brightness boost
+  var pcBrightnessWatcher = null;
+
+  try {
+    var savedBr = window.localStorage && window.localStorage.getItem(PC_BRIGHTNESS_KEY);
+    if (savedBr != null) {
+      var parsedBr = Number(savedBr);
+      if (Number.isFinite(parsedBr) && parsedBr >= 0.5 && parsedBr <= 3.0) {
+        pcBrightnessLevel = Math.round(parsedBr * 4) / 4;
+      }
+    }
+  } catch (e) {}
+
+  function applyUniformBrightnessToMaterial(mat, level) {
+    if (!mat || !mat.uniforms) return false;
+    var u = mat.uniforms;
+    var changed = false;
+    var isReset = Math.abs(level - 1.0) < 0.01;
+
+    // 1. Micro-step native `size` uniform (0.25px increments, e.g. 1.0 -> 1.25 -> 1.50 -> 1.75)
+    if (u.size && typeof u.size.value === "number") {
+      if (typeof mat.__fcOrigPointSize !== "number") {
+        mat.__fcOrigPointSize = u.size.value;
+      }
+      var nextSize = isReset ? mat.__fcOrigPointSize : level;
+      if (Math.abs(u.size.value - nextSize) > 0.005) {
+        u.size.value = nextSize;
+        changed = true;
+      }
+    }
+
+    // 2. Subtle neon-green brightness lift (capped at 0.35 so green stays clearly green vs white inside box!)
+    if (u.colorStep && Array.isArray(u.colorStep.value) && u.colorStep.value.length) {
+      var cs = u.colorStep.value;
+      if (!mat.__fcOrigColorSteps || mat.__fcOrigColorSteps.length !== cs.length) {
+        mat.__fcOrigColorSteps = cs.map(function (step) {
+          if (!step || typeof step !== "object") return null;
+          var rgbObj = step.rgb;
+          var hsvObj = step.hsv;
+          return {
+            rgb: (rgbObj && typeof rgbObj.r === "number")
+              ? { r: rgbObj.r, g: rgbObj.g, b: rgbObj.b }
+              : null,
+            hsv: (hsvObj && typeof hsvObj.x === "number")
+              ? { x: hsvObj.x, y: hsvObj.y, z: hsvObj.z }
+              : null
+          };
+        });
+      }
+
+      var lift = level > 1.0 ? Math.min(0.35, (level - 1.0) * 0.22) : 0;
+      var dimScale = level < 1.0 ? Math.max(0.45, level) : 1.0;
+
+      for (var i = 0; i < cs.length; i++) {
+        var orig = mat.__fcOrigColorSteps[i];
+        var step = cs[i];
+        if (!orig || !step) continue;
+
+        if (orig.rgb && step.rgb && typeof step.rgb.r === "number") {
+          var nr, ng, nb;
+          if (isReset) {
+            nr = orig.rgb.r; ng = orig.rgb.g; nb = orig.rgb.b;
+          } else if (level > 1.0) {
+            nr = orig.rgb.r + (1.0 - orig.rgb.r) * lift;
+            ng = orig.rgb.g + (1.0 - orig.rgb.g) * lift;
+            nb = orig.rgb.b + (1.0 - orig.rgb.b) * (lift * 0.55);
+          } else {
+            nr = orig.rgb.r * dimScale;
+            ng = orig.rgb.g * dimScale;
+            nb = orig.rgb.b * dimScale;
+          }
+          if (Math.abs(step.rgb.r - nr) > 0.001 || Math.abs(step.rgb.g - ng) > 0.001 || Math.abs(step.rgb.b - nb) > 0.001) {
+            step.rgb.r = nr; step.rgb.g = ng; step.rgb.b = nb;
+            changed = true;
+          }
+        }
+
+        if (orig.hsv && step.hsv && typeof step.hsv.x === "number") {
+          var nx = orig.hsv.x;
+          var ny, nz;
+          if (isReset) {
+            ny = orig.hsv.y; nz = orig.hsv.z;
+          } else if (level > 1.0) {
+            ny = Math.max(0.62, orig.hsv.y * (1.0 - lift));
+            nz = 1.0;
+          } else {
+            ny = orig.hsv.y;
+            nz = Math.max(0.45, orig.hsv.z * dimScale);
+          }
+          if (Math.abs(step.hsv.y - ny) > 0.001 || Math.abs(step.hsv.z - nz) > 0.001) {
+            step.hsv.x = nx; step.hsv.y = ny; step.hsv.z = nz;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    mat.__fcAppliedBrightness = level;
+    return changed;
+  }
+
+  function applyPointCloudBrightnessToScene(level, forceRefresh) {
+    var li = window.lidarInstances;
+    var pc = li && li.pointCloudData;
+    if (!pc) return false;
+
+    var touched = false;
+    if (pc.material && applyUniformBrightnessToMaterial(pc.material, level)) {
+      touched = true;
+    }
+    try {
+      var root = pc.parent;
+      while (root && root.parent) root = root.parent;
+      if (root && typeof root.traverse === "function") {
+        root.traverse(function (obj) {
+          if (obj && obj.isPoints && obj.material && obj.material !== pc.material) {
+            if (applyUniformBrightnessToMaterial(obj.material, level)) touched = true;
+          }
+        });
+      }
+    } catch (e) {}
+
+    if ((touched || forceRefresh) && typeof li.emitViewRefresh === "function") {
+      try { li.emitViewRefresh(); } catch (e) {}
+    }
+    return touched;
+  }
+
+  function ensureBrightnessWatcher() {
+    if (Math.abs(pcBrightnessLevel - 1.0) < 0.01) {
+      if (pcBrightnessWatcher) {
+        clearInterval(pcBrightnessWatcher);
+        pcBrightnessWatcher = null;
+      }
+      return;
+    }
+    if (pcBrightnessWatcher) return;
+    pcBrightnessWatcher = setInterval(function () {
+      if (Math.abs(pcBrightnessLevel - 1.0) < 0.01) {
+        clearInterval(pcBrightnessWatcher);
+        pcBrightnessWatcher = null;
+        return;
+      }
+      if (window.lidarInstances && window.lidarInstances.pointCloudData) {
+        var mat = window.lidarInstances.pointCloudData.material;
+        if (mat && (Math.abs((mat.__fcAppliedBrightness || 1.0) - pcBrightnessLevel) > 0.005 ||
+            (mat.uniforms && mat.uniforms.size && Math.abs(mat.uniforms.size.value - pcBrightnessLevel) > 0.005))) {
+          applyPointCloudBrightnessToScene(pcBrightnessLevel, true);
+        }
+      }
+    }, 300);
+  }
+
+  function adjustPointCloudBrightness(delta, resetToDefault) {
+    if (resetToDefault) {
+      pcBrightnessLevel = 1.0;
+    } else {
+      var next = Math.round((pcBrightnessLevel + delta) * 4) / 4;
+      pcBrightnessLevel = Math.max(0.5, Math.min(3.0, next));
+    }
+    try {
+      if (window.localStorage) window.localStorage.setItem(PC_BRIGHTNESS_KEY, String(pcBrightnessLevel));
+    } catch (e) {}
+
+    applyPointCloudBrightnessToScene(pcBrightnessLevel, true);
+    ensureBrightnessWatcher();
+
+    var sizeStr = pcBrightnessLevel.toFixed(2) + "px";
+    var zh = isZhUi();
+    showToast(
+      zh
+        ? ("点云微调: " + sizeStr + " (Shift + - / = · Shift + 0 重置)")
+        : ("Điểm ảnh LiDAR: " + sizeStr + " (Shift + - / = · Shift + 0 mặc định)")
+    );
+  }
+
+  if (Math.abs(pcBrightnessLevel - 1.0) >= 0.01) {
+    ensureBrightnessWatcher();
+  }
+
   window.addEventListener("keydown", function (ev) {
     if (!ev || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     var isShiftTab = Boolean(ev.shiftKey) && (ev.code === "Tab" || ev.key === "Tab");
     if (!isShiftTab && isEditableTarget(ev.target)) return;
 
     var ds = document.documentElement ? document.documentElement.dataset : null;
+    var isBrightnessUp = Boolean(ev.shiftKey) && (ev.code === "Equal" || ev.key === "+");
+    var isBrightnessDown = Boolean(ev.shiftKey) && (ev.code === "Minus" || ev.key === "_");
+    var isBrightnessReset = Boolean(ev.shiftKey) && ev.code === "Digit0";
+    if ((isBrightnessUp || isBrightnessDown || isBrightnessReset) && window.lidarInstances) {
+      if (!ds || ds.fcLicensed !== "1") {
+        showToast("Chưa kích hoạt bản quyền! Mở Side Panel để kích hoạt.", true);
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (isBrightnessReset) adjustPointCloudBrightness(0, true);
+      else adjustPointCloudBrightness(isBrightnessUp ? 0.25 : -0.25, false);
+      return;
+    }
+
     var isPlainZ = !ev.shiftKey && (ev.code === "KeyZ" || String(ev.key || "").toLowerCase() === "z");
     if (isPlainZ && window.lidarInstances && ds && ds.fcLicensed === "1") {
       if (tryUndoLastSnap()) {

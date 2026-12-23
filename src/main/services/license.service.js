@@ -23,7 +23,11 @@ const TERMINAL_REASONS = new Set([
   "KEY_NOT_FOUND",
   "EMAIL_MISMATCH",
   "DEVICE_MISMATCH",
-  "KEY_EXPIRED"
+  "KEY_EXPIRED",
+  "LOCKED",
+  "ACTIVATE_FAILED",
+  "NOT_ACTIVATED",
+  "LOGGED_OUT"
 ]);
 
 let heartbeatTimer = null;
@@ -95,6 +99,7 @@ async function activateLicense(payload = {}) {
         runtimeConfig: null,
         lastVerifiedAt: Date.now()
       });
+      stopHeartbeat();
       return { ok: false, valid: false, message: failState.message, state: failState };
     }
 
@@ -116,6 +121,7 @@ async function activateLicense(payload = {}) {
       message: needsMandatoryUpdate ? "Phiên bản quá cũ, vui lòng cập nhật bản mới." : "Kích hoạt thành công!",
       lastVerifiedAt: Date.now()
     });
+    if (okState.valid) startHeartbeat();
     return { ok: true, valid: okState.valid, state: okState };
   } catch (err) {
     return {
@@ -133,6 +139,7 @@ async function verifyLicenseWithServer(force = false) {
   const deviceId = getHardwareDeviceId();
 
   if (!apiBase || !current || !current.email || !current.licenseKey) {
+    stopHeartbeat();
     return saveLicenseState({
       valid: false,
       reason: "NOT_ACTIVATED",
@@ -143,6 +150,7 @@ async function verifyLicenseWithServer(force = false) {
   }
 
   if (!force && current.valid === false && TERMINAL_REASONS.has(current.reason)) {
+    stopHeartbeat();
     return current;
   }
 
@@ -154,7 +162,14 @@ async function verifyLicenseWithServer(force = false) {
     });
     const data = await resp.json();
 
+    if (resp.status >= 500 || resp.status === 429) {
+      if (current.valid && current.expiresAt && new Date(current.expiresAt).getTime() > Date.now()) {
+        return current;
+      }
+    }
+
     if (!resp.ok || !data.valid) {
+      stopHeartbeat();
       return saveLicenseState({
         valid: false,
         userName: current.userName,
@@ -215,6 +230,7 @@ function getLicenseStatus() {
 }
 
 function logoutLicense() {
+  stopHeartbeat();
   return saveLicenseState({
     valid: false,
     reason: "LOGGED_OUT",
@@ -225,8 +241,17 @@ function logoutLicense() {
 }
 
 function startHeartbeat() {
-  if (heartbeatTimer) clearInterval(heartbeatTimer);
-  heartbeatTimer = setInterval(() => verifyLicenseWithServer(false), 5 * 60 * 1000);
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  const stored = store.get([LICENSE_STATE_KEY]);
+  const current = stored && stored[LICENSE_STATE_KEY];
+  // Never start background verify polling if unactivated or already locked/expired/mismatched
+  if (!current || !current.email || !current.licenseKey) return;
+  if (current.valid === false && TERMINAL_REASONS.has(current.reason)) return;
+
+  heartbeatTimer = setInterval(() => verifyLicenseWithServer(false), 30 * 60 * 1000);
   verifyLicenseWithServer(false);
 }
 

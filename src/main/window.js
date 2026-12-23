@@ -204,6 +204,21 @@ function createTab(ctx, opts = {}) {
   ctx.mainWindow.contentView.addChildView(wv);
   wcToCtx.set(wv.webContents.id, ctx);
 
+  wv.webContents.on("before-input-event", (ev, input) => {
+    if (!input || input.type !== "keyDown") return;
+    const isF12 = input.key === "F12" || input.code === "F12";
+    const isDevToolsChord = (input.meta && input.alt && input.code === "KeyI") ||
+      (input.control && input.shift && input.code === "KeyI");
+    if (isF12 || isDevToolsChord) {
+      ev.preventDefault();
+      if (wv.webContents.isDevToolsOpened()) {
+        wv.webContents.closeDevTools();
+      } else {
+        wv.webContents.openDevTools({ mode: "detach" });
+      }
+    }
+  });
+
   wv.webContents.on("enter-html-full-screen", () => {
     ctx.isHtmlFullscreen = true;
     layoutWindow(ctx);
