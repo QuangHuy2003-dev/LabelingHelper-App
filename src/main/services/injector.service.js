@@ -181,14 +181,15 @@ function buildContentBundle() {
 
 async function injectIntoXiaomiWebView(webContents) {
   if (!webContents || webContents.isDestroyed()) return;
-  const bundle = buildContentBundle();
   const frames = webContents.mainFrame ? webContents.mainFrame.framesInSubtree : [];
+  let bundle = null;
   for (const frame of frames) {
     const url = frame.url || "";
     if (!/^https?:\/\/([a-z0-9-]+\.)*xiaomi\.srv\//i.test(url)) continue;
     try {
       const already = await frame.executeJavaScript("Boolean(window.__LH_INJECTED__)", true);
       if (already) continue;
+      if (bundle === null) bundle = buildContentBundle();
       await frame.executeJavaScript(bundle, true);
     } catch (err) {
       console.error("[Injector] Frame failed:", url, err && err.message ? err.message : err);

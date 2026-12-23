@@ -79,11 +79,11 @@
       meta.framesImages = payload.data.images;
       meta.tag = payload.data.tag || meta.tag;
       meta.version += 1;
-      scheduleEmit(true);
+      if (cameraActive) scheduleEmit(true);
     } else if (kind === "get_calibration" && Array.isArray(payload.data)) {
       meta.calibs = payload.data;
       meta.version += 1;
-      scheduleEmit(true);
+      if (cameraActive) scheduleEmit(true);
     }
   }
 
@@ -378,18 +378,17 @@
   };
 
   function scheduleEmit(forceMeta) {
+    if (!cameraActive) return;
     if (forceMeta) {
-      cameraActive = true;
       collectSnapshot(true);
       return;
     }
-    if (!cameraActive) return;
     if (rafPending) return;
     rafPending = true;
     setTimeout(function () {
       rafPending = false;
       if (cameraActive) collectSnapshot(false);
-    }, 16);
+    }, 50);
   }
 
   // Also listen to pointerup/keyup on document for immediate 3D drag/key-move sync
