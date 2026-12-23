@@ -9,7 +9,7 @@ let cachedMachineId = null;
 function readOsHardwareUuid() {
   try {
     if (process.platform === "darwin") {
-      const out = execSync("ioreg -rd1 -c IOPlatformExpertDevice", { encoding: "utf8", timeout: 2000 });
+      const out = execSync("/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice", { encoding: "utf8", timeout: 2000 });
       const m = out.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/);
       if (m && m[1]) return m[1].trim();
     } else if (process.platform === "win32") {
@@ -30,11 +30,14 @@ function getHardwareDeviceId() {
   if (cachedMachineId) return cachedMachineId;
   const uuid = readOsHardwareUuid();
   const cpus = os.cpus() || [];
+  // On macOS, os.hostname() changes dynamically with Wi-Fi/DHCP/router DNS — never include it!
+  // On Windows, keep os.hostname() unchanged so existing Windows activations stay 100% compatible.
+  const hostPart = process.platform === "darwin" ? "" : os.hostname();
   const raw = [
     uuid,
     os.platform(),
     os.arch(),
-    os.hostname(),
+    hostPart,
     cpus[0] ? cpus[0].model : "",
     String(cpus.length),
     String(os.totalmem())
