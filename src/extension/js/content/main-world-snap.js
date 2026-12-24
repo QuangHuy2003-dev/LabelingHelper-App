@@ -243,6 +243,12 @@
       var dr = Math.abs((Number(cur.rotation.y) || 0) - item.afterRot.y);
       if (dr > 0.005) return false;
     }
+    if (item.afterDim && cur.dimension) {
+      var dd = Math.abs((Number(cur.dimension.x) || 0) - item.afterDim.x)
+        + Math.abs((Number(cur.dimension.y) || 0) - item.afterDim.y)
+        + Math.abs((Number(cur.dimension.z) || 0) - item.afterDim.z);
+      if (dd > 0.005) return false;
+    }
     return true;
   }
 
@@ -441,7 +447,7 @@
     var fzy = -sxr * cyr;
     var fzz = cxr * cyr;
 
-    var isWidthMode = (mode === "slide-left" || mode === "slide-right");
+    var isWidthMode = (mode === "slide-left" || mode === "slide-right" || mode === "fit-width-both");
     var isRawWidthMode = isWidthMode && Boolean(options && options.widthStrategy === "raw");
     var isTopMode = (mode === "slide-top");
     var isBottomMode = (mode === "slide-bottom");
@@ -630,6 +636,7 @@
     if (maxVal < minVal) return null;
 
     var padding = 0.004;
+    var newDimX = dx;
     var newLength = dz;
     var offsetZ = 0;
     var offsetX = 0;
@@ -642,6 +649,11 @@
       offsetX = maxVal + (padding / 2) - (dx / 2);
     } else if (mode === "slide-left") {
       offsetX = minVal - (padding / 2) + (dx / 2);
+    } else if (mode === "fit-width-both") {
+      var fittedW = (maxVal - minVal) + padding;
+      if (fittedW < 0.35 || fittedW > dx * 2.5) return null;
+      newDimX = fittedW;
+      offsetX = (minVal + maxVal) / 2;
     } else if (mode === "slide-top") {
       offsetY = maxVal + (padding / 2) - (dy / 2);
     } else if (mode === "slide-bottom") {
@@ -657,7 +669,7 @@
         y: cy + fzy * offsetZ + rxy * offsetX + uyy * offsetY,
         z: cz + fzz * offsetZ + rxz * offsetX + uyz * offsetY
       },
-      dimension: { x: dx, y: dy, z: newLength },
+      dimension: { x: newDimX, y: dy, z: newLength },
       pointCount: n
     };
   }
@@ -748,7 +760,7 @@
 
   var lastMKeyState = { selId: null, frame: null, mode: null };
 
-  function fitSelectedCubeLength(direction, forceBottom) {
+  function fitSelectedCubeLength(direction, forceBottom, fitBoth) {
     var li = window.lidarInstances;
     if (!li || !li.instancesTree || typeof li.updateCube !== "function") {
       showToast("Không tìm thấy lidarInstances!", true);
@@ -784,6 +796,35 @@
     var zh = isZhUi();
     var nbMode = getNbSnapMode();
     if (viewGroup === "TOP" && direction !== "vertical") {
+      if (fitBoth) {
+        // Shift + N / B in TOP view: straighten yaw along main flank, then fit BOTH left & right flanks
+        var alignedBase = cube;
+        var topAlign = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
+        if (topAlign && !topAlign.unchanged) {
+          alignedBase = Object.assign({}, cube, {
+            position: topAlign.position,
+            rotation: topAlign.rotation
+          });
+        }
+        var bothW = computeFitLengthLocal(alignedBase, pcPos.array, "fit-width-both", { widthStrategy: nbMode });
+        if (!bothW) {
+          showToast(zh ? "两侧点云不足，无法同时贴齐左右！" : "Không đủ điểm ảnh 2 bên hông để khít cả 2 bên!", true);
+          return;
+        }
+        var prevTopBothSnap = cloneCubeSnapshot(cube);
+        var nextRot = alignedBase.rotation || cube.rotation;
+        var nextTopBothCube = Object.assign({}, cube, {
+          position: bothW.position,
+          dimension: bothW.dimension,
+          rotation: nextRot,
+          quaternion: eulerXYZToQuaternion(nextRot.x || 0, nextRot.y || 0, nextRot.z || 0)
+        });
+        li.updateCube(nextTopBothCube);
+        pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevTopBothSnap, afterPos: bothW.position, afterRot: nextRot, afterDim: bothW.dimension }]);
+        var topBothTag = nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] ");
+        showToast(topBothTag + (zh ? "[顶视图] 已贴齐左右两侧 #" : "[TOP] Đã khít 2 bên hông #") + (cube.number != null ? cube.number : selId) + " (" + bothW.pointCount + (zh ? " 点)" : " điểm)"));
+        return;
+      }
       var topRes = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
       if (!topRes) {
         showToast(zh ? "目标区域内点云数量不足，无法对齐！" : "Không đủ điểm ảnh trong vùng xe để căn sát!", true);
@@ -823,15 +864,25 @@
         ? (zh ? "[底] 已贴齐车轮 #" : "[BOTTOM] Đã kéo sát bánh xe #")
         : (zh ? "[顶] 已贴齐车顶 #" : "[TOP] Đã kéo sát nóc xe #");
     } else if (viewGroup === "FRONT") {
-      mode = isFrontOrLeft ? "slide-left" : "slide-right";
-      toastLabel = isFrontOrLeft
-        ? (zh ? "[前视图] 已贴齐左侧 #" : "[FRONT] Đã kéo sát mép Trái #")
-        : (zh ? "[前视图] 已贴齐右侧 #" : "[FRONT] Đã kéo sát mép Phải #");
+      if (fitBoth) {
+        mode = "fit-width-both";
+        toastLabel = zh ? "[前视图] 已贴齐左右两侧 #" : "[FRONT] Đã khít 2 bên hông #";
+      } else {
+        mode = isFrontOrLeft ? "slide-left" : "slide-right";
+        toastLabel = isFrontOrLeft
+          ? (zh ? "[前视图] 已贴齐左侧 #" : "[FRONT] Đã kéo sát mép Trái #")
+          : (zh ? "[前视图] 已贴齐右侧 #" : "[FRONT] Đã kéo sát mép Phải #");
+      }
     } else {
-      mode = isFrontOrLeft ? "slide-front" : "slide-back";
-      toastLabel = isFrontOrLeft
-        ? (zh ? "[侧视图] 已贴齐车头 #" : "[SIDE] Đã kéo sát Đầu xe #")
-        : (zh ? "[侧视图] 已贴齐车尾 #" : "[SIDE] Đã kéo sát Đuôi xe #");
+      if (fitBoth) {
+        mode = "both";
+        toastLabel = zh ? "[侧视图] 已贴齐前后两端 #" : "[SIDE] Đã khít cả Đầu & Đuôi #";
+      } else {
+        mode = isFrontOrLeft ? "slide-front" : "slide-back";
+        toastLabel = isFrontOrLeft
+          ? (zh ? "[侧视图] 已贴齐车头 #" : "[SIDE] Đã kéo sát Đầu xe #")
+          : (zh ? "[侧视图] 已贴齐车尾 #" : "[SIDE] Đã kéo sát Đuôi xe #");
+      }
     }
 
     var modeTag = (viewGroup === "FRONT" && direction !== "vertical")
@@ -839,16 +890,22 @@
       : "";
     var res = computeFitLengthLocal(cube, pcPos.array, mode, { widthStrategy: nbMode });
     if (!res) {
-      showToast(zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!", true);
+      showToast(
+        fitBoth
+          ? (zh ? "两侧点云不足，无法同时贴齐！" : "Không đủ điểm ảnh cả 2 bên để khít toàn bộ!")
+          : (zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!"),
+        true
+      );
       return;
     }
 
     var prevSlideSnap = cloneCubeSnapshot(cube);
     var nextCube = Object.assign({}, cube, {
-      position: res.position
+      position: res.position,
+      dimension: fitBoth ? res.dimension : cube.dimension
     });
     li.updateCube(nextCube);
-    pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation }]);
+    pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation, afterDim: fitBoth ? res.dimension : null }]);
     showToast(modeTag + toastLabel + (cube.number != null ? cube.number : selId) + " (" + res.pointCount + (zh ? " 点)" : " điểm)"));
   }
 
@@ -1846,8 +1903,9 @@
       try { li.emitViewRefresh(); } catch (e) {}
     }
 
+    // Keep batch undo strictly inside Shift+Tab's "Hoàn tác" button so pressing plain Z
+    // only undoes a single-frame edit (never accidentally wipes all auto-created frames!)
     lastAutoCreatedBatch = batchUndo;
-    if (undoEntries.length) pushSnapUndo(undoEntries);
 
     if (prefs.autoGroundSnap !== false) {
       var queuedAt = Date.now();
@@ -2445,9 +2503,9 @@
     } else if (isM) {
       fitSelectedCubeLength("vertical", !!ev.shiftKey);
     } else if (isSnapFront) {
-      fitSelectedCubeLength("front");
+      fitSelectedCubeLength("front", false, !!ev.shiftKey);
     } else {
-      fitSelectedCubeLength("back");
+      fitSelectedCubeLength("back", false, !!ev.shiftKey);
     }
   }, true);
 })();

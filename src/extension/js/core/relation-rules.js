@@ -299,7 +299,7 @@
     var fzy = -sxr * cyr;
     var fzz = cxr * cyr;
 
-    var isWidthMode = (mode === "slide-left" || mode === "slide-right");
+    var isWidthMode = (mode === "slide-left" || mode === "slide-right" || mode === "fit-width-both");
     var isRawWidthMode = isWidthMode && Boolean(options && options.widthStrategy === "raw");
     var isTopMode = (mode === "slide-top");
     var isBottomMode = (mode === "slide-bottom");
@@ -490,6 +490,7 @@
     if (maxVal < minVal) return null;
 
     var padding = 0.004;
+    var newDimX = dx;
     var newLength = dz;
     var offsetZ = 0;
     var offsetX = 0;
@@ -502,6 +503,11 @@
       offsetX = maxVal + (padding / 2) - (dx / 2);
     } else if (mode === "slide-left") {
       offsetX = minVal - (padding / 2) + (dx / 2);
+    } else if (mode === "fit-width-both") {
+      var fittedW = (maxVal - minVal) + padding;
+      if (fittedW < 0.35 || fittedW > dx * 2.5) return null;
+      newDimX = fittedW;
+      offsetX = (minVal + maxVal) / 2;
     } else if (mode === "slide-top") {
       offsetY = maxVal + (padding / 2) - (dy / 2);
     } else if (mode === "slide-bottom") {
@@ -518,7 +524,7 @@
         z: cz + fzz * offsetZ + rxz * offsetX + uyz * offsetY
       },
       dimension: {
-        x: dx,
+        x: newDimX,
         y: dy,
         z: newLength
       },
