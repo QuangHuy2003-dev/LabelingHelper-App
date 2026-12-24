@@ -504,10 +504,11 @@
     } else if (mode === "slide-left") {
       offsetX = minVal - (padding / 2) + (dx / 2);
     } else if (mode === "fit-width-both") {
-      var fittedW = (maxVal - minVal) + padding;
-      if (fittedW < 0.35 || fittedW > dx * 2.5) return null;
-      newDimX = fittedW;
+      if ((maxVal - minVal) < 0.25) return null;
       offsetX = (minVal + maxVal) / 2;
+    } else if (mode === "center-length-both") {
+      if ((maxVal - minVal) < 0.25) return null;
+      offsetZ = (minVal + maxVal) / 2;
     } else if (mode === "slide-top") {
       offsetY = maxVal + (padding / 2) - (dy / 2);
     } else if (mode === "slide-bottom") {

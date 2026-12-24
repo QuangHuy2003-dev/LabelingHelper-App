@@ -650,10 +650,11 @@
     } else if (mode === "slide-left") {
       offsetX = minVal - (padding / 2) + (dx / 2);
     } else if (mode === "fit-width-both") {
-      var fittedW = (maxVal - minVal) + padding;
-      if (fittedW < 0.35 || fittedW > dx * 2.5) return null;
-      newDimX = fittedW;
+      if ((maxVal - minVal) < 0.25) return null;
       offsetX = (minVal + maxVal) / 2;
+    } else if (mode === "center-length-both") {
+      if ((maxVal - minVal) < 0.25) return null;
+      offsetZ = (minVal + maxVal) / 2;
     } else if (mode === "slide-top") {
       offsetY = maxVal + (padding / 2) - (dy / 2);
     } else if (mode === "slide-bottom") {
@@ -815,14 +816,13 @@
         var nextRot = alignedBase.rotation || cube.rotation;
         var nextTopBothCube = Object.assign({}, cube, {
           position: bothW.position,
-          dimension: bothW.dimension,
           rotation: nextRot,
           quaternion: eulerXYZToQuaternion(nextRot.x || 0, nextRot.y || 0, nextRot.z || 0)
         });
         li.updateCube(nextTopBothCube);
-        pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevTopBothSnap, afterPos: bothW.position, afterRot: nextRot, afterDim: bothW.dimension }]);
+        pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevTopBothSnap, afterPos: bothW.position, afterRot: nextRot }]);
         var topBothTag = nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] ");
-        showToast(topBothTag + (zh ? "[顶视图] 已贴齐左右两侧 #" : "[TOP] Đã khít 2 bên hông #") + (cube.number != null ? cube.number : selId) + " (" + bothW.pointCount + (zh ? " 点)" : " điểm)"));
+        showToast(topBothTag + (zh ? "[顶视图] 已居中贴齐两侧 #" : "[TOP] Đã căn sát đều 2 bên hông #") + (cube.number != null ? cube.number : selId) + " (" + bothW.pointCount + (zh ? " 点)" : " điểm)"));
         return;
       }
       var topRes = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
@@ -866,7 +866,7 @@
     } else if (viewGroup === "FRONT") {
       if (fitBoth) {
         mode = "fit-width-both";
-        toastLabel = zh ? "[前视图] 已贴齐左右两侧 #" : "[FRONT] Đã khít 2 bên hông #";
+        toastLabel = zh ? "[前视图] 已居中贴齐两侧 #" : "[FRONT] Đã căn sát đều 2 bên hông #";
       } else {
         mode = isFrontOrLeft ? "slide-left" : "slide-right";
         toastLabel = isFrontOrLeft
@@ -875,8 +875,8 @@
       }
     } else {
       if (fitBoth) {
-        mode = "both";
-        toastLabel = zh ? "[侧视图] 已贴齐前后两端 #" : "[SIDE] Đã khít cả Đầu & Đuôi #";
+        mode = "center-length-both";
+        toastLabel = zh ? "[侧视图] 已居中贴齐前后 #" : "[SIDE] Đã căn sát đều Đầu & Đuôi #";
       } else {
         mode = isFrontOrLeft ? "slide-front" : "slide-back";
         toastLabel = isFrontOrLeft
@@ -892,7 +892,7 @@
     if (!res) {
       showToast(
         fitBoth
-          ? (zh ? "两侧点云不足，无法同时贴齐！" : "Không đủ điểm ảnh cả 2 bên để khít toàn bộ!")
+          ? (zh ? "两侧点云不足，无法同时贴齐！" : "Không đủ điểm ảnh cả 2 bên để căn đều!")
           : (zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!"),
         true
       );
@@ -901,11 +901,10 @@
 
     var prevSlideSnap = cloneCubeSnapshot(cube);
     var nextCube = Object.assign({}, cube, {
-      position: res.position,
-      dimension: fitBoth ? res.dimension : cube.dimension
+      position: res.position
     });
     li.updateCube(nextCube);
-    pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation, afterDim: fitBoth ? res.dimension : null }]);
+    pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation }]);
     showToast(modeTag + toastLabel + (cube.number != null ? cube.number : selId) + " (" + res.pointCount + (zh ? " 点)" : " điểm)"));
   }
 
