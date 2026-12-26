@@ -25,9 +25,11 @@ const store = require("./services/store.service");
 const licenseService = require("./services/license.service");
 const updaterService = require("./services/updater.service");
 
-// Prevent Windows DWM occlusion from falsely hiding WebContentsView surfaces on maximize/fullscreen.
+// Prevent Windows DWM occlusion from falsely hiding WebContentsView surfaces.
+// Keep renderer processes from being backgrounded so LiDAR pages keep painting while focused.
 // Leave Chromium's GPU blocklist & rasterization defaults intact so Windows machines with older GPU drivers stay stable.
 app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
 
 app.on("child-process-gone", (_ev, details) => {
   if (details && details.type === "GPU") {

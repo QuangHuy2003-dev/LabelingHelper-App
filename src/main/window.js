@@ -10,6 +10,8 @@ const TARGET_URL = "http://global-autolabeling-service.evad.xiaomi.srv/appen/ui#
 const TASKS_LIST_URL = "http://global-autolabeling-service.evad.xiaomi.srv/appen/ui#/worker-jobs/tasks/in-progress";
 const TOOLBAR_HEIGHT = 86;
 const SIDEPANEL_WIDTH = 390;
+const WIN_IDLE_REPAINT_MS = 90 * 1000;
+const WIN_REPAINT_SETTLE_MS = 80;
 
 let nextTabId = 1;
 
@@ -25,6 +27,31 @@ const windows = new Set();
 const wcToCtx = new Map();
 let lastUpdaterStatus = null;
 
+function setViewVisible(view, visible) {
+  if (view && typeof view.setVisible === "function") {
+    view.setVisible(visible);
+  }
+}
+
+function showView(view, bounds) {
+  if (!isViewAlive(view)) return;
+  // Show first: Windows ignores bounds changes while a WebContentsView is hidden.
+  setViewVisible(view, true);
+  view.setBounds(bounds);
+}
+
+function hideViewKeepSurface(view, parkX, parkY) {
+  if (!isViewAlive(view)) return;
+  setViewVisible(view, false);
+  // Keep a 1x1 compositor surface. A 0x0 WebContentsView on Windows often stays blank after restore.
+  view.setBounds({
+    x: Math.max(0, parkX),
+    y: Math.max(0, parkY),
+    width: 1,
+    height: 1
+  });
+}
+
 function layoutWindow(ctx) {
   if (!ctx || !ctx.mainWindow || ctx.mainWindow.isDestroyed()) return;
   const [width, height] = ctx.mainWindow.getContentSize();
@@ -32,31 +59,33 @@ function layoutWindow(ctx) {
   const full = ctx.isHtmlFullscreen || ctx.isWinFullscreen;
   const barH = full ? 0 : TOOLBAR_HEIGHT;
   const panelW = (ctx.sidePanelOpen && !full) ? SIDEPANEL_WIDTH : 0;
-  const contentW = Math.max(0, width - panelW);
-  const contentH = Math.max(0, height - barH);
+  const contentW = Math.max(1, width - panelW);
+  const contentH = Math.max(1, height - barH);
+  const contentBounds = { x: 0, y: barH, width: contentW, height: contentH };
 
   if (isViewAlive(ctx.toolbarView)) {
-    ctx.toolbarView.setBounds({ x: 0, y: 0, width: full ? 0 : width, height: barH });
-    if (typeof ctx.toolbarView.setVisible === "function") {
-      ctx.toolbarView.setVisible(!full);
+    if (full) {
+      hideViewKeepSurface(ctx.toolbarView, 0, 0);
+    } else {
+      showView(ctx.toolbarView, { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, barH) });
     }
   }
   for (const tab of ctx.tabs) {
-    if (isViewAlive(tab.webView)) {
-      const isActive = tab.id === ctx.activeTabId;
-      if (isActive) {
-        tab.webView.setBounds({ x: 0, y: barH, width: contentW, height: contentH });
-        tab.webView.setVisible(true);
-      } else {
-        tab.webView.setVisible(false);
-        tab.webView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
-      }
+    if (!isViewAlive(tab.webView)) continue;
+    const isActive = tab.id === ctx.activeTabId;
+    if (isActive) {
+      showView(tab.webView, contentBounds);
+    } else {
+      // Keep the live content size so the compositor surface survives tab switches.
+      setViewVisible(tab.webView, false);
+      tab.webView.setBounds(contentBounds);
     }
   }
   if (isViewAlive(ctx.sidePanelView)) {
-    ctx.sidePanelView.setBounds({ x: contentW, y: barH, width: panelW, height: contentH });
-    if (typeof ctx.sidePanelView.setVisible === "function") {
-      ctx.sidePanelView.setVisible(panelW > 0);
+    if (panelW > 0) {
+      showView(ctx.sidePanelView, { x: contentW, y: barH, width: panelW, height: contentH });
+    } else {
+      hideViewKeepSurface(ctx.sidePanelView, Math.max(0, width - 1), Math.max(0, barH));
     }
   }
 }
@@ -79,7 +108,7 @@ function forceRepaintActiveWebView(ctx) {
     ctx._repaintTimer = null;
   }
   try {
-    active.webView.setBounds({ x: 0, y: barH, width: contentW - 1, height: contentH });
+    showView(active.webView, { x: 0, y: barH, width: contentW - 1, height: contentH });
   } catch {}
   ctx._repaintTimer = setTimeout(() => {
     ctx._repaintTimer = null;
@@ -92,7 +121,24 @@ function forceRepaintActiveWebView(ctx) {
         cur.webView.webContents.invalidate();
       }
     } catch {}
-  }, 16);
+  }, WIN_REPAINT_SETTLE_MS);
+}
+
+function stopWinIdleRepaint(ctx) {
+  if (ctx && ctx._idleRepaintTimer) {
+    clearInterval(ctx._idleRepaintTimer);
+    ctx._idleRepaintTimer = null;
+  }
+}
+
+function startWinIdleRepaint(ctx) {
+  if (process.platform !== "win32" || !ctx) return;
+  stopWinIdleRepaint(ctx);
+  ctx._idleRepaintTimer = setInterval(() => {
+    if (!ctx.mainWindow || ctx.mainWindow.isDestroyed()) return;
+    if (ctx.mainWindow.isMinimized() || !ctx.mainWindow.isVisible() || !ctx.mainWindow.isFocused()) return;
+    scheduleRelayout(ctx);
+  }, WIN_IDLE_REPAINT_MS);
 }
 
 function scheduleRelayout(ctx) {
@@ -196,16 +242,13 @@ function activateTab(ctx, tabId) {
   const target = ctx.tabs.find((t) => t.id === tabId);
   if (!target) return;
   ctx.activeTabId = target.id;
-  for (const t of ctx.tabs) {
-    if (isViewAlive(t.webView) && typeof t.webView.webContents.setBackgroundThrottling === "function") {
-      try { t.webView.webContents.setBackgroundThrottling(t.id !== target.id); } catch {}
-    }
-  }
   if (isViewAlive(target.webView) && ctx.mainWindow && !ctx.mainWindow.isDestroyed()) {
     try {
       ctx.mainWindow.contentView.addChildView(target.webView);
     } catch {}
   }
+  // Keep Chromium's default background throttling. Disabling it while a view is hidden
+  // can desync the Windows compositor and leave the labeling surface blank.
   layoutWindow(ctx);
   forceRepaintActiveWebView(ctx);
   syncNavStateForCtx(ctx);
@@ -427,7 +470,8 @@ function createMainWindow(opts = {}) {
     webPreferences: {
       preload: path.join(__dirname, "../preload/toolbar.js"),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: true
     }
   });
   toolbarView.webContents.loadFile(path.join(__dirname, "../renderer/toolbar.html"), {
@@ -438,7 +482,8 @@ function createMainWindow(opts = {}) {
     webPreferences: {
       preload: path.join(__dirname, "../preload/sidepanel.js"),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: true
     }
   });
   sidePanelView.webContents.loadFile(path.join(__dirname, "../extension/sidepanel.html"));
@@ -482,6 +527,7 @@ function createMainWindow(opts = {}) {
   mainWindow.on("unmaximize", () => scheduleRelayout(ctx));
   mainWindow.on("restore", () => scheduleRelayout(ctx));
   mainWindow.on("show", () => scheduleRelayout(ctx));
+  mainWindow.on("focus", () => scheduleRelayout(ctx));
   mainWindow.on("enter-full-screen", () => {
     ctx.isWinFullscreen = true;
     scheduleRelayout(ctx);
@@ -490,6 +536,7 @@ function createMainWindow(opts = {}) {
     ctx.isWinFullscreen = false;
     scheduleRelayout(ctx);
   });
+  startWinIdleRepaint(ctx);
 
   toolbarView.webContents.on("did-finish-load", () => {
     if (lastUpdaterStatus && isViewAlive(toolbarView)) {
@@ -545,6 +592,11 @@ function createMainWindow(opts = {}) {
   });
 
   mainWindow.on("closed", () => {
+    stopWinIdleRepaint(ctx);
+    if (ctx._repaintTimer) {
+      clearTimeout(ctx._repaintTimer);
+      ctx._repaintTimer = null;
+    }
     if (ctx.unsubscribeStore) ctx.unsubscribeStore();
     if (ctx.cameraWindow && !ctx.cameraWindow.isDestroyed()) {
       ctx.cameraWindow.close();
@@ -624,7 +676,7 @@ function toggleSidePanel(wc) {
   const ctx = getWindowByWebContents(wc);
   if (!ctx) return;
   ctx.sidePanelOpen = !ctx.sidePanelOpen;
-  layoutWindow(ctx);
+  scheduleRelayout(ctx);
 }
 
 function newTab(wc) {

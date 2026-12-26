@@ -1,6 +1,6 @@
 {
   "name": "labeling-helper-app",
-  "version": "2.1.17",
+  "version": "2.1.18",
   "private": true,
   "description": "Labeling Helper Desktop App (macOS & Windows) with GitHub Auto-Update",
   "main": "src/main/index.js",
@@ -13,11 +13,11 @@
     "build:all": "npm run build:mac && npm run build:win"
   },
   "dependencies": {
-    "electron-updater": "^6.3.9"
+    "electron-updater": "6.8.12"
   },
   "devDependencies": {
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8"
+    "electron": "45.8.2",
+    "electron-builder": "26.18.1"
   },
   "build": {
     "appId": "com.labelinghelper.desktop",
@@ -57,7 +57,7 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "QuangHuy1993",
+        "owner": "QuangHuy2003-dev",
         "repo": "LabelingHelper-App"
       }
     ]
