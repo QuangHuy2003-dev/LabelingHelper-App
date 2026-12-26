@@ -377,8 +377,30 @@
     scheduleEmit(true);
   };
 
+  var lastPollQuickSig = "";
+  function computeQuickCameraSig() {
+    try {
+      var li = window.lidarInstances;
+      var store = hookedStore || findReduxStore();
+      var lidarState = store && typeof store.getState === "function" ? (store.getState().lidar || null) : null;
+      var curFrame = (li && typeof li._currentFrame === "number")
+        ? li._currentFrame
+        : (lidarState && typeof lidarState.currentFrame === "number" ? lidarState.currentFrame : 0);
+      var selectedId = lidarState && lidarState.selectedCube != null ? String(lidarState.selectedCube) : "";
+      var cubes = (li && li.instancesTree && selectedId && li.instancesTree[selectedId]) ? li.instancesTree[selectedId].cubes : null;
+      var liveCube = cubes ? cubes[curFrame] : null;
+      var posSig = (liveCube && liveCube.position)
+        ? (liveCube.position.x + "," + liveCube.position.y + "," + liveCube.position.z + "," + (liveCube.rotation ? liveCube.rotation.y : 0))
+        : "";
+      return meta.version + "|" + curFrame + "|" + selectedId + "|" + posSig;
+    } catch (e) {
+      return "";
+    }
+  }
+
   function scheduleEmit(forceMeta) {
     if (!cameraActive) return;
+    lastPollQuickSig = computeQuickCameraSig();
     if (forceMeta) {
       collectSnapshot(true);
       return;
@@ -397,7 +419,11 @@
 
   setInterval(function () {
     if (cameraActive && document.visibilityState !== "hidden") {
-      scheduleEmit(false);
+      var qSig = computeQuickCameraSig();
+      if (qSig !== lastPollQuickSig) {
+        lastPollQuickSig = qSig;
+        scheduleEmit(false);
+      }
     }
-  }, 600);
+  }, 1500);
 })();

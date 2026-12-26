@@ -25,11 +25,9 @@ const store = require("./services/store.service");
 const licenseService = require("./services/license.service");
 const updaterService = require("./services/updater.service");
 
-// Prevent Windows DWM/DirectComposition occlusion from turning maximized/fullscreen WebContentsView pure white,
-// and ensure hardware GPU acceleration is used for heavy 3D LiDAR WebGL rendering.
-app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion,WidgetLayering");
-app.commandLine.appendSwitch("enable-gpu-rasterization");
-app.commandLine.appendSwitch("ignore-gpu-blocklist");
+// Prevent Windows DWM occlusion from falsely hiding WebContentsView surfaces on maximize/fullscreen.
+// Leave Chromium's GPU blocklist & rasterization defaults intact so Windows machines with older GPU drivers stay stable.
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
 
 app.on("child-process-gone", (_ev, details) => {
   if (details && details.type === "GPU") {

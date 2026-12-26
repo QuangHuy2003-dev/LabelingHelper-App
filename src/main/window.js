@@ -46,8 +46,11 @@ function layoutWindow(ctx) {
       const isActive = tab.id === ctx.activeTabId;
       if (isActive) {
         tab.webView.setBounds({ x: 0, y: barH, width: contentW, height: contentH });
+        tab.webView.setVisible(true);
+      } else {
+        tab.webView.setVisible(false);
+        tab.webView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
       }
-      tab.webView.setVisible(isActive);
     }
   }
   if (isViewAlive(ctx.sidePanelView)) {
@@ -58,9 +61,46 @@ function layoutWindow(ctx) {
   }
 }
 
+function forceRepaintActiveWebView(ctx) {
+  if (process.platform !== "win32") return;
+  if (!ctx || !ctx.mainWindow || ctx.mainWindow.isDestroyed()) return;
+  const active = getActiveTab(ctx);
+  if (!active || !isViewAlive(active.webView)) return;
+  const [width, height] = ctx.mainWindow.getContentSize();
+  if (width <= 2 || height <= 2) return;
+  const full = ctx.isHtmlFullscreen || ctx.isWinFullscreen;
+  const barH = full ? 0 : TOOLBAR_HEIGHT;
+  const panelW = (ctx.sidePanelOpen && !full) ? SIDEPANEL_WIDTH : 0;
+  const contentW = Math.max(2, width - panelW);
+  const contentH = Math.max(2, height - barH);
+
+  if (ctx._repaintTimer) {
+    clearTimeout(ctx._repaintTimer);
+    ctx._repaintTimer = null;
+  }
+  try {
+    active.webView.setBounds({ x: 0, y: barH, width: contentW - 1, height: contentH });
+  } catch {}
+  ctx._repaintTimer = setTimeout(() => {
+    ctx._repaintTimer = null;
+    if (!ctx.mainWindow || ctx.mainWindow.isDestroyed()) return;
+    const cur = getActiveTab(ctx);
+    if (!cur || !isViewAlive(cur.webView)) return;
+    layoutWindow(ctx);
+    try {
+      if (typeof cur.webView.webContents.invalidate === "function") {
+        cur.webView.webContents.invalidate();
+      }
+    } catch {}
+  }, 16);
+}
+
 function scheduleRelayout(ctx) {
   layoutWindow(ctx);
-  setTimeout(() => layoutWindow(ctx), 80);
+  setTimeout(() => {
+    layoutWindow(ctx);
+    forceRepaintActiveWebView(ctx);
+  }, 80);
 }
 
 function relayoutAllWindows() {
@@ -161,7 +201,13 @@ function activateTab(ctx, tabId) {
       try { t.webView.webContents.setBackgroundThrottling(t.id !== target.id); } catch {}
     }
   }
+  if (isViewAlive(target.webView) && ctx.mainWindow && !ctx.mainWindow.isDestroyed()) {
+    try {
+      ctx.mainWindow.contentView.addChildView(target.webView);
+    } catch {}
+  }
   layoutWindow(ctx);
+  forceRepaintActiveWebView(ctx);
   syncNavStateForCtx(ctx);
   broadcastTabs(ctx);
   if (ctx.cameraWindow && !ctx.cameraWindow.isDestroyed()) {
@@ -200,10 +246,18 @@ function removeTabFromCtx(ctx, tabId) {
       ? ctx.tabs.find((t) => t.id === removed.openerTabId)
       : null;
     const nextTab = opener || ctx.tabs[Math.min(idx, ctx.tabs.length - 1)] || ctx.tabs[0];
-    if (nextTab) ctx.activeTabId = nextTab.id;
+    if (nextTab) {
+      ctx.activeTabId = nextTab.id;
+      if (isViewAlive(nextTab.webView) && ctx.mainWindow && !ctx.mainWindow.isDestroyed()) {
+        try {
+          ctx.mainWindow.contentView.addChildView(nextTab.webView);
+        } catch {}
+      }
+    }
   }
 
   layoutWindow(ctx);
+  forceRepaintActiveWebView(ctx);
   syncNavStateForCtx(ctx);
   broadcastTabs(ctx);
 }
@@ -251,11 +305,11 @@ function createTab(ctx, opts = {}) {
 
   wv.webContents.on("enter-html-full-screen", () => {
     ctx.isHtmlFullscreen = true;
-    layoutWindow(ctx);
+    scheduleRelayout(ctx);
   });
   wv.webContents.on("leave-html-full-screen", () => {
     ctx.isHtmlFullscreen = false;
-    layoutWindow(ctx);
+    scheduleRelayout(ctx);
   });
 
   wv.webContents.setWindowOpenHandler(({ url }) => {
@@ -298,7 +352,10 @@ function createTab(ctx, opts = {}) {
     tab.loading = false;
     tab.url = wv.webContents.getURL() || tab.url;
     tab.title = wv.webContents.getTitle() || tab.title;
-    if (tab.id === ctx.activeTabId) syncNavStateForCtx(ctx, { loading: false });
+    if (tab.id === ctx.activeTabId) {
+      syncNavStateForCtx(ctx, { loading: false });
+      forceRepaintActiveWebView(ctx);
+    }
     broadcastTabs(ctx);
     injectIntoXiaomiWebView(wv.webContents).then(() => {
       if (ctx.cameraWindow && !ctx.cameraWindow.isDestroyed()) {

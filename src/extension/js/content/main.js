@@ -840,6 +840,20 @@
       if (!needAutoValid && !checkSidebar) return;
       for (var i = 0; i < mutations.length; i++) {
         var m = mutations[i];
+        // Fast O(1) path for attribute ("class") mutations — skip all unrelated React hover/tooltip churn
+        if (m.type === "attributes") {
+          var attrT = m.target;
+          var cl = attrT && attrT.classList;
+          if (!cl) continue;
+          if (needAutoValid && !autoValidRelevant && (cl.contains("easyform-modal") || cl.contains("ant-modal") || cl.contains("easyform-form"))) {
+            autoValidRelevant = true;
+          }
+          if (checkSidebar && !sidebarRelevant && (cl.contains("ant-select-dropdown") || cl.contains("ant-select-selection-item"))) {
+            sidebarRelevant = true;
+          }
+          if ((!needAutoValid || autoValidRelevant) && (!checkSidebar || sidebarRelevant)) break;
+          continue;
+        }
         if (m.addedNodes && m.addedNodes.length > 0) {
           if (needAutoValid) autoValidRelevant = true;
           if (checkSidebar && !sidebarRelevant) {
@@ -851,7 +865,8 @@
                 tCls.indexOf("b-Sidebar__categor") !== -1 ||
                 tCls.indexOf("ant-select-") !== -1 ||
                 tCls.indexOf("rc-virtual-list") !== -1 ||
-                tCls.indexOf("shape-move-exchange-form") !== -1
+                tCls.indexOf("shape-move-exchange-form") !== -1 ||
+                tCls.indexOf("review-form") !== -1
               ) {
                 sidebarRelevant = true;
               } else {
@@ -860,13 +875,13 @@
                   if (n && n.nodeType === 1) {
                     var cls = typeof n.className === "string" ? n.className : "";
                     if (
-                      cls.indexOf("b-Sidebar__categor") !== -1 ||
+                      cls.indexOf("b-Sidebar") !== -1 ||
                       cls.indexOf("ant-select-") !== -1 ||
                       cls.indexOf("rc-virtual-list") !== -1 ||
                       cls.indexOf("shape-move-exchange-form") !== -1 ||
+                      cls.indexOf("review-form") !== -1 ||
                       cls.indexOf("modal") !== -1 ||
-                      (cls.indexOf("b-Sidebar") !== -1 && n.querySelector && n.querySelector(".b-Sidebar__category-header")) ||
-                      (n.querySelector && n.querySelector(".ant-select-dropdown, .shape-move-exchange-form"))
+                      n.parentElement === document.body
                     ) {
                       sidebarRelevant = true;
                       break;
@@ -878,16 +893,9 @@
           }
           if ((!needAutoValid || autoValidRelevant) && (!checkSidebar || sidebarRelevant)) break;
         }
-        var t = m.target;
-        if (needAutoValid && !autoValidRelevant && t && t.classList && (t.classList.contains("easyform-modal") || t.classList.contains("ant-modal") || t.classList.contains("easyform-form"))) {
-          autoValidRelevant = true;
-        }
-        if (checkSidebar && !sidebarRelevant && t && t.classList && (t.classList.contains("ant-select-dropdown") || t.classList.contains("ant-select-selection-item"))) {
-          sidebarRelevant = true;
-        }
       }
       if (autoValidRelevant) C.scheduleAutoValidCheck(240);
-      if (sidebarRelevant) scheduleCategoryViOverlay_(50);
+      if (sidebarRelevant) scheduleCategoryViOverlay_(60);
     });
 
     observer.observe(root, {
