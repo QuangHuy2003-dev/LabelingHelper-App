@@ -17,14 +17,27 @@ const {
   closeTab,
   closeSelfTab,
   pushCameraState,
-  getCameraSnapshot
+  getCameraSnapshot,
+  relayoutAllWindows
 } = require("./window");
 const { registerIpc } = require("./ipc/register-ipc");
 const store = require("./services/store.service");
 const licenseService = require("./services/license.service");
 const updaterService = require("./services/updater.service");
 
-app.commandLine.appendSwitch("disable-renderer-backgrounding");
+// Prevent Windows DWM/DirectComposition occlusion from turning maximized/fullscreen WebContentsView pure white,
+// and ensure hardware GPU acceleration is used for heavy 3D LiDAR WebGL rendering.
+app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion,WidgetLayering");
+app.commandLine.appendSwitch("enable-gpu-rasterization");
+app.commandLine.appendSwitch("ignore-gpu-blocklist");
+
+app.on("child-process-gone", (_ev, details) => {
+  if (details && details.type === "GPU") {
+    console.error("[GPU] child-process-gone:", details.reason, "exitCode:", details.exitCode);
+    setTimeout(() => relayoutAllWindows(), 120);
+    setTimeout(() => relayoutAllWindows(), 420);
+  }
+});
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {

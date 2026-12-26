@@ -13,5 +13,6 @@ contextBridge.exposeInMainWorld("electronBridge", {
   sendCameraState: (payload) => ipcRenderer.send("camera:state-push", payload),
   listSavedAccounts: () => ipcRenderer.invoke("auth:list-accounts"),
   saveAccount: (payload) => ipcRenderer.invoke("auth:save-account", payload),
-  deleteSavedAccount: (username) => ipcRenderer.invoke("auth:delete-account", username)
+  deleteSavedAccount: (username) => ipcRenderer.invoke("auth:delete-account", username),
+  translateZhToVi: (text) => ipcRenderer.invoke("app:translate-zh-vi", text)
 });

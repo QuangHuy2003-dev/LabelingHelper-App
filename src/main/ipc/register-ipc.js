@@ -103,6 +103,34 @@ function registerIpc({
   ipcMain.handle(CH.UPDATER_GET_INFO, () => updaterService.getUpdaterInfo());
   ipcMain.on(CH.UPDATER_INSTALL, () => updaterService.quitAndInstall());
   ipcMain.on("app:open-changelog", (e) => openChangelogModal(e.sender));
+
+  const zhViCache = new Map();
+  ipcMain.handle("app:translate-zh-vi", async (_e, text) => {
+    const raw = String(text || "").trim();
+    if (!raw) return { ok: false, translated: "" };
+    if (zhViCache.has(raw)) return { ok: true, translated: zhViCache.get(raw) };
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=zh-CN&tl=vi&dt=t&q=" + encodeURIComponent(raw);
+      const resp = await fetch(url, { signal: ctrl.signal });
+      if (!resp.ok) return { ok: false, translated: "" };
+      const data = await resp.json();
+      const out = Array.isArray(data && data[0])
+        ? data[0].map((seg) => (Array.isArray(seg) && seg[0] ? String(seg[0]) : "")).join("").trim()
+        : "";
+      if (out) {
+        if (zhViCache.size > 300) zhViCache.clear();
+        zhViCache.set(raw, out);
+        return { ok: true, translated: out };
+      }
+      return { ok: false, translated: "" };
+    } catch {
+      return { ok: false, translated: "" };
+    } finally {
+      clearTimeout(tid);
+    }
+  });
 }
 
 module.exports = { registerIpc };

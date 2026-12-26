@@ -760,8 +760,602 @@
   }
 
   var lastMKeyState = { selId: null, frame: null, mode: null };
+  var batchSnapState = { active: false, cancelled: false };
 
-  function fitSelectedCubeLength(direction, forceBottom, fitBoth) {
+  function fireClickOnCard(el) {
+    if (!el) return false;
+    var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+    var names = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+    for (var i = 0; i < names.length; i++) {
+      try {
+        var Ctor = names[i].indexOf("pointer") === 0 && window.PointerEvent ? window.PointerEvent : MouseEvent;
+        el.dispatchEvent(new Ctor(names[i], opts));
+      } catch (e0) {}
+    }
+    try { if (typeof el.click === "function") el.click(); } catch (e1) {}
+    return true;
+  }
+
+  function clickFrameCardInDoc(doc, oneBased) {
+    if (!doc || !doc.querySelectorAll) return false;
+    var selectors = [".frame-card-row-inner .frame-card", ".frame-card-row .frame-card", ".frame-card"];
+    var cards = null;
+    for (var s = 0; s < selectors.length; s++) {
+      var list = doc.querySelectorAll(selectors[s]);
+      if (list && list.length) {
+        cards = list;
+        break;
+      }
+    }
+    if (!cards) return false;
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      var numEl = card.querySelector(".frame-num span, .frame-num");
+      var txt = (numEl && numEl.textContent) || card.textContent || "";
+      var m = String(txt).match(/\d+/);
+      if (m && Number(m[0]) === oneBased) {
+        fireClickOnCard(card);
+        if (numEl && numEl !== card) fireClickOnCard(numEl);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function dispatchFrameStepKey(forward) {
+    var evInit = {
+      bubbles: true,
+      cancelable: true,
+      key: forward ? "." : ",",
+      code: forward ? "Period" : "Comma",
+      keyCode: forward ? 190 : 188,
+      which: forward ? 190 : 188,
+      shiftKey: false
+    };
+    try { window.dispatchEvent(new KeyboardEvent("keydown", evInit)); } catch (e0) {}
+    try { document.dispatchEvent(new KeyboardEvent("keydown", evInit)); } catch (e1) {}
+    try {
+      if (document.body) document.body.dispatchEvent(new KeyboardEvent("keydown", evInit));
+    } catch (e2) {}
+  }
+
+  function jumpToFrameInMainWorld(targetFrameIdx) {
+    var oneBased = targetFrameIdx + 1;
+    // 1. Try clicking timeline card directly in current doc or accessible parent/top doc
+    var clicked = clickFrameCardInDoc(document, oneBased);
+    if (!clicked && window.parent && window.parent !== window) {
+      try { clicked = clickFrameCardInDoc(window.parent.document, oneBased); } catch (eP) {}
+    }
+    if (!clicked && window.top && window.top !== window) {
+      try { clicked = clickFrameCardInDoc(window.top.document, oneBased); } catch (eT) {}
+    }
+    // 2. If not clicked directly (e.g. cross-frame), notify main-world-extractor via FC_NAVIGATE_FRAME
+    if (!clicked) {
+      var payload = { source: "fc-isolated", type: "FC_NAVIGATE_FRAME", frameIndex: oneBased };
+      try { window.postMessage(payload, "*"); } catch (eM0) {}
+      if (window.parent && window.parent !== window) {
+        try { window.parent.postMessage(payload, "*"); } catch (eM1) {}
+      }
+      if (window.top && window.top !== window) {
+        try { window.top.postMessage(payload, "*"); } catch (eM2) {}
+      }
+    }
+    return true;
+  }
+
+  function waitForFramePointCloudReady(li, targetFrameIdx, prevPcSig, timeoutMs) {
+    return new Promise(function (resolve) {
+      var startAt = Date.now();
+      var limit = timeoutMs || 2200;
+      var lastStepAt = startAt;
+      function check() {
+        if (batchSnapState.cancelled) {
+          resolve(false);
+          return;
+        }
+        var now = Date.now();
+        var curF = li && typeof li._currentFrame === "number" ? li._currentFrame : null;
+        var sig = getPointCloudSignature(li);
+        var pcAttr = li && li.pointCloudData && li.pointCloudData.geometry && li.pointCloudData.geometry.attributes && li.pointCloudData.geometry.attributes.position;
+        var hasPts = Boolean(pcAttr && pcAttr.array && pcAttr.array.length >= 9);
+        if (curF === targetFrameIdx && hasPts && (!prevPcSig || sig !== prevPcSig)) {
+          resolve(true);
+          return;
+        }
+        // Fallback: if clicking timeline card didn't move _currentFrame after 180ms, nudge with '.' / ',' key
+        if (curF !== null && curF !== targetFrameIdx && (now - lastStepAt) >= 180) {
+          lastStepAt = now;
+          dispatchFrameStepKey(targetFrameIdx > curF);
+        }
+        if ((now - startAt) >= limit) {
+          resolve(curF === targetFrameIdx && hasPts);
+          return;
+        }
+        requestAnimationFrame(check);
+      }
+      requestAnimationFrame(check);
+    });
+  }
+
+  function applySingleFrameSnap(li, selId, frameNum, direction, viewGroup, nbMode, forceBottom) {
+    var pcPos = li.pointCloudData && li.pointCloudData.geometry && li.pointCloudData.geometry.attributes && li.pointCloudData.geometry.attributes.position;
+    if (!pcPos || !pcPos.array || pcPos.array.length < 3) return { error: "no-pc" };
+    var cubesMap = li.instancesTree[selId] && li.instancesTree[selId].cubes;
+    var cube = cubesMap && cubesMap[frameNum];
+    if (!cube || cube.isEmpty) return { error: "no-cube" };
+
+    var isFrontOrLeft = direction === "front";
+    var zh = isZhUi();
+
+    if (viewGroup === "TOP" && direction !== "vertical") {
+      var topRes = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
+      if (!topRes) return { error: "few-points" };
+      if (topRes.unchanged) return { unchanged: true, cube: cube };
+      var prevTopSnap = cloneCubeSnapshot(cube);
+      var nextTopCube = Object.assign({}, cube, {
+        position: topRes.position,
+        rotation: topRes.rotation,
+        quaternion: eulerXYZToQuaternion(topRes.rotation.x, topRes.rotation.y, topRes.rotation.z)
+      });
+      li.updateCube(nextTopCube);
+      var sideTxt = topRes.side === 1
+        ? (zh ? "右侧" : "hông Phải")
+        : (zh ? "左侧" : "hông Trái");
+      var topLabel = zh
+        ? ("[顶视图] 已拉直并贴齐" + sideTxt + " #")
+        : ("[TOP] Đã căn thẳng & sát " + sideTxt + " #");
+      var topTag = nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] ");
+      return {
+        ok: true,
+        cube: cube,
+        pointCount: topRes.pointCount,
+        modeTag: topTag,
+        toastLabel: topLabel,
+        undoEntry: { id: selId, frameNum: frameNum, prevCube: prevTopSnap, afterPos: topRes.position, afterRot: topRes.rotation }
+      };
+    }
+
+    var mode;
+    var toastLabel;
+    if (direction === "vertical") {
+      var useBottom = Boolean(forceBottom) || (
+        lastMKeyState.selId === selId &&
+        lastMKeyState.frame === frameNum &&
+        lastMKeyState.mode === "slide-top"
+      );
+      mode = useBottom ? "slide-bottom" : "slide-top";
+      lastMKeyState = { selId: selId, frame: frameNum, mode: mode };
+      toastLabel = useBottom
+        ? (zh ? "[底] 已贴齐车轮 #" : "[BOTTOM] Đã kéo sát bánh xe #")
+        : (zh ? "[顶] 已贴齐车顶 #" : "[TOP] Đã kéo sát nóc xe #");
+    } else if (viewGroup === "FRONT") {
+      mode = isFrontOrLeft ? "slide-left" : "slide-right";
+      toastLabel = isFrontOrLeft
+        ? (zh ? "[前视图] 已贴齐左侧 #" : "[FRONT] Đã kéo sát mép Trái #")
+        : (zh ? "[前视图] 已贴齐右侧 #" : "[FRONT] Đã kéo sát mép Phải #");
+    } else {
+      mode = isFrontOrLeft ? "slide-front" : "slide-back";
+      toastLabel = isFrontOrLeft
+        ? (zh ? "[侧视图] 已贴齐车头 #" : "[SIDE] Đã kéo sát Đầu xe #")
+        : (zh ? "[侧视图] 已贴齐车尾 #" : "[SIDE] Đã kéo sát Đuôi xe #");
+    }
+
+    var modeTag = (viewGroup === "FRONT" && direction !== "vertical")
+      ? (nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] "))
+      : "";
+    var res = computeFitLengthLocal(cube, pcPos.array, mode, { widthStrategy: nbMode });
+    if (!res) return { error: "few-points" };
+
+    var prevSlideSnap = cloneCubeSnapshot(cube);
+    var nextCube = Object.assign({}, cube, {
+      position: res.position
+    });
+    li.updateCube(nextCube);
+    return {
+      ok: true,
+      cube: cube,
+      pointCount: res.pointCount,
+      modeTag: modeTag,
+      toastLabel: toastLabel,
+      undoEntry: { id: selId, frameNum: frameNum, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation }
+    };
+  }
+
+  function runBatchSnapAllFrames(li, selId, origFrame, direction, viewGroup, nbMode, customTargetFrames) {
+    var zh = isZhUi();
+    if (batchSnapState.active) {
+      batchSnapState.cancelled = true;
+      showToast(zh ? "已停止批量贴边" : "Đã dừng kéo sát hàng loạt");
+      return;
+    }
+
+    var cubesMap = (li.instancesTree[selId] && li.instancesTree[selId].cubes) || {};
+    var targetFrames = Array.isArray(customTargetFrames)
+      ? customTargetFrames.filter(function (fn) {
+          return Number.isFinite(fn) && cubesMap[fn] && !cubesMap[fn].isEmpty;
+        }).sort(function (a, b) { return a - b; })
+      : Object.keys(cubesMap)
+          .map(Number)
+          .filter(function (fn) {
+            return Number.isFinite(fn) && fn >= origFrame && cubesMap[fn] && !cubesMap[fn].isEmpty;
+          })
+          .sort(function (a, b) { return a - b; });
+
+    if (!targetFrames.length) {
+      showToast(zh ? "请先选择至少 1 个有效帧！" : "Hãy chọn ít nhất 1 frame có khung!", true);
+      return;
+    }
+
+    if (targetFrames.length === 1 && targetFrames[0] === origFrame) {
+      var singleRes = applySingleFrameSnap(li, selId, origFrame, direction, viewGroup, nbMode, false);
+      if (singleRes && singleRes.ok) {
+        pushSnapUndo([singleRes.undoEntry]);
+        var numTxt = singleRes.cube && singleRes.cube.number != null ? singleRes.cube.number : selId;
+        showToast(singleRes.modeTag + singleRes.toastLabel + numTxt + " (" + singleRes.pointCount + (zh ? " 点)" : " điểm)"));
+      } else if (singleRes && singleRes.error === "few-points") {
+        showToast(zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!", true);
+      }
+      return;
+    }
+
+    var sampleCube = cubesMap[origFrame] || cubesMap[targetFrames[0]];
+    var numLabel = sampleCube && sampleCube.number != null ? sampleCube.number : selId;
+    var isFrontOrLeft = direction === "front";
+    var actionText;
+    if (viewGroup === "TOP") {
+      actionText = isFrontOrLeft
+        ? (zh ? "[顶视图] 拉直贴左" : "[TOP] Căn thẳng & sát hông Trái")
+        : (zh ? "[顶视图] 拉直贴右" : "[TOP] Căn thẳng & sát hông Phải");
+    } else if (viewGroup === "FRONT") {
+      actionText = isFrontOrLeft
+        ? (zh ? "[前视图] 贴左侧" : "[FRONT] Kéo sát mép Trái")
+        : (zh ? "[前视图] 贴右侧" : "[FRONT] Kéo sát mép Phải");
+    } else {
+      actionText = isFrontOrLeft
+        ? (zh ? "[侧视图] 贴车头" : "[SIDE] Kéo sát Đầu xe")
+        : (zh ? "[侧视图] 贴车尾" : "[SIDE] Kéo sát Đuôi xe");
+    }
+    var modeTag = (viewGroup === "FRONT" || viewGroup === "TOP")
+      ? (nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] "))
+      : "";
+
+    var orderedFrames = targetFrames.slice();
+    var origIdx = orderedFrames.indexOf(origFrame);
+    if (origIdx > 0) {
+      orderedFrames.splice(origIdx, 1);
+      orderedFrames.unshift(origFrame);
+    }
+
+    batchSnapState.active = true;
+    batchSnapState.cancelled = false;
+    var batchUndo = [];
+    var snappedCount = 0;
+
+    (async function () {
+      try {
+        for (var i = 0; i < orderedFrames.length; i++) {
+          if (batchSnapState.cancelled) break;
+          var fn = orderedFrames[i];
+          var curF = typeof li._currentFrame === "number" ? li._currentFrame : null;
+          if (curF !== fn) {
+            var prevSig = getPointCloudSignature(li);
+            jumpToFrameInMainWorld(fn);
+            var ready = await waitForFramePointCloudReady(li, fn, prevSig, 2200);
+            if (!ready || batchSnapState.cancelled) continue;
+          }
+          var res = applySingleFrameSnap(li, selId, fn, direction, viewGroup, nbMode, false);
+          if (res && res.ok) {
+            snappedCount++;
+            batchUndo.push(res.undoEntry);
+          }
+          showToast(
+            modeTag + actionText + " #" + numLabel + " (" + (i + 1) + "/" + orderedFrames.length + ")" +
+            (zh ? " · Esc 停止" : " · Esc để dừng")
+          );
+        }
+      } finally {
+        var wasCancelled = batchSnapState.cancelled;
+        batchSnapState.active = false;
+        batchSnapState.cancelled = false;
+        if (batchUndo.length) {
+          pushSnapUndo(batchUndo);
+        }
+        if (typeof origFrame === "number" && li._currentFrame !== origFrame) {
+          jumpToFrameInMainWorld(origFrame);
+        }
+        if (wasCancelled) {
+          showToast(modeTag + actionText + " #" + numLabel + (zh ? " 已停止 (" : " đã dừng (") + snappedCount + "/" + orderedFrames.length + " frame)");
+        } else if (snappedCount > 0) {
+          showToast(modeTag + actionText + " #" + numLabel + (zh ? " 完成 (" : " xong (") + snappedCount + "/" + orderedFrames.length + " frame)");
+        } else {
+          showToast(zh ? "所有帧均无足够点云可贴边！" : "Không có frame nào đủ điểm ảnh để kéo sát!", true);
+        }
+      }
+    })();
+  }
+
+  var batchSnapPopupCleanup = null;
+
+  function closeBatchSnapPopup() {
+    var existing = document.getElementById("__fc_batch_snap_popup__");
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    if (typeof batchSnapPopupCleanup === "function") {
+      try { batchSnapPopupCleanup(); } catch (e) {}
+      batchSnapPopupCleanup = null;
+    }
+  }
+
+  function openBatchSnapPopup(li, selId, origFrame, initialDirection, viewGroup, nbMode) {
+    var zh = isZhUi();
+    var existing = document.getElementById("__fc_batch_snap_popup__");
+    if (existing && existing.__fcSetDirection) {
+      existing.__fcSetDirection(initialDirection);
+      return;
+    }
+    closeBatchSnapPopup();
+
+    var cubesMap = (li.instancesTree[selId] && li.instancesTree[selId].cubes) || {};
+    var totalFrames = typeof li._frameLength === "number" && li._frameLength > 0 ? li._frameLength : 20;
+    var existingFrames = [];
+    var existingSet = new Set();
+    for (var fi = 0; fi < totalFrames; fi++) {
+      if (cubesMap[fi] && !cubesMap[fi].isEmpty) {
+        existingFrames.push(fi);
+        existingSet.add(fi);
+      }
+    }
+    if (!existingFrames.length) {
+      showToast(zh ? "该目标没有可贴边的帧！" : "Xe này không có frame nào có khung!", true);
+      return;
+    }
+
+    var sampleCube = cubesMap[origFrame] || cubesMap[existingFrames[0]];
+    var numLabel = sampleCube && sampleCube.number != null ? sampleCube.number : selId;
+    var currentDirection = initialDirection === "back" ? "back" : "front";
+    var selectedSet = new Set();
+    for (var ei = 0; ei < existingFrames.length; ei++) {
+      if (existingFrames[ei] >= origFrame) selectedSet.add(existingFrames[ei]);
+    }
+    if (!selectedSet.size) selectedSet.add(existingFrames[0]);
+    var lastClickedCell = null;
+
+    var dirFrontLabel = viewGroup === "FRONT"
+      ? (zh ? "左侧 (B)" : "Mép Trái (B)")
+      : (viewGroup === "TOP" ? (zh ? "拉直+左侧 (B)" : "Thẳng & Trái (B)") : (zh ? "车头 (B)" : "Đầu xe (B)"));
+    var dirBackLabel = viewGroup === "FRONT"
+      ? (zh ? "右侧 (N)" : "Mép Phải (N)")
+      : (viewGroup === "TOP" ? (zh ? "拉直+右侧 (N)" : "Thẳng & Phải (N)") : (zh ? "车尾 (N)" : "Đuôi xe (N)"));
+    var modeBadge = (viewGroup === "FRONT" || viewGroup === "TOP")
+      ? (nbMode === "raw" ? (zh ? "原始" : "Đời đầu") : (zh ? "滤波" : "Lọc nhiễu"))
+      : "";
+
+    var wrap = document.createElement("div");
+    wrap.id = "__fc_batch_snap_popup__";
+    wrap.style.cssText = [
+      "position:fixed",
+      "top:50%",
+      "left:50%",
+      "transform:translate(-50%,-50%)",
+      "z-index:2147483646",
+      "width:440px",
+      "max-width:calc(100vw - 28px)",
+      "background:rgba(15,23,42,0.97)",
+      "color:#f8fafc",
+      "border:1px solid rgba(56,189,248,0.45)",
+      "border-radius:14px",
+      "padding:14px 16px",
+      "box-shadow:0 22px 60px rgba(0,0,0,0.62)",
+      "backdrop-filter:blur(12px)",
+      "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+      "font-size:13px"
+    ].join(";");
+
+    var html = [
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">',
+      '  <div>',
+      '    <div style="font-weight:700;font-size:14px;color:#38bdf8;">' +
+        (zh ? "批量贴边" : "Kéo sát hàng loạt") + " · #" + numLabel + " · " + viewGroup +
+        (modeBadge ? (' <span style="font-size:11px;padding:2px 6px;border-radius:5px;background:rgba(56,189,248,0.18);color:#bae6fd;margin-left:4px;">' + modeBadge + "</span>") : "") +
+      "    </div>",
+      '    <div style="font-size:11px;color:#94a3b8;margin-top:2px;">' +
+        (zh ? ("当前第 " + (origFrame + 1) + " 帧 · 点击或填区间选帧（保持尺寸不变）") : ("Đang ở Frame " + (origFrame + 1) + " · Chọn dải frame cần kéo sát (giữ nguyên kích thước)")) +
+      "    </div>",
+      "  </div>",
+      '  <button type="button" id="__fc_bs_close__" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;line-height:1;padding:2px 6px;">×</button>',
+      "</div>",
+
+      '<div style="display:flex;gap:6px;margin-bottom:10px;">',
+      '  <button type="button" id="__fc_bs_dir_front__" style="flex:1;padding:7px 10px;border-radius:8px;cursor:pointer;font-size:12px;font-weight:700;border:1px solid rgba(148,163,184,0.3);"></button>',
+      '  <button type="button" id="__fc_bs_dir_back__" style="flex:1;padding:7px 10px;border-radius:8px;cursor:pointer;font-size:12px;font-weight:700;border:1px solid rgba(148,163,184,0.3);"></button>',
+      "</div>",
+
+      '<div style="display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap;">',
+      '  <span style="font-size:12px;color:#cbd5e1;">' + (zh ? "从" : "Từ") + "</span>",
+      '  <input id="__fc_bs_from__" type="number" min="1" max="' + totalFrames + '" style="width:58px;padding:4px 6px;border-radius:6px;border:1px solid rgba(148,163,184,0.35);background:#0f172a;color:#f8fafc;font-size:12px;text-align:center;" />',
+      '  <span style="font-size:12px;color:#cbd5e1;">' + (zh ? "到" : "đến") + "</span>",
+      '  <input id="__fc_bs_to__" type="number" min="1" max="' + totalFrames + '" style="width:58px;padding:4px 6px;border-radius:6px;border:1px solid rgba(148,163,184,0.35);background:#0f172a;color:#f8fafc;font-size:12px;text-align:center;" />',
+      '  <button type="button" id="__fc_bs_q_fromcur__" style="margin-left:auto;padding:4px 8px;border-radius:6px;border:1px solid rgba(148,163,184,0.3);background:rgba(30,41,59,0.9);color:#e2e8f0;font-size:11px;cursor:pointer;">' + (zh ? "从当前" : "Từ hiện tại") + "</button>",
+      '  <button type="button" id="__fc_bs_q_all__" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(148,163,184,0.3);background:rgba(30,41,59,0.9);color:#e2e8f0;font-size:11px;cursor:pointer;">' + (zh ? "全部" : "Tất cả") + "</button>",
+      '  <button type="button" id="__fc_bs_q_clear__" style="padding:4px 8px;border-radius:6px;border:1px solid rgba(148,163,184,0.3);background:rgba(30,41,59,0.9);color:#94a3b8;font-size:11px;cursor:pointer;">' + (zh ? "清空" : "Bỏ") + "</button>",
+      "</div>",
+
+      '<div style="background:rgba(2,6,23,0.55);border:1px solid rgba(148,163,184,0.18);border-radius:10px;padding:9px;margin-bottom:12px;">',
+      '  <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#94a3b8;margin-bottom:7px;">',
+      "    <span>" + (zh ? "目标帧时间轴（Shift+点击选区间）" : "Timeline của xe (Shift+Click chọn dải)") + "</span>",
+      '    <span><span style="color:#38bdf8;">■</span> ' + (zh ? "已选" : "Sẽ kéo") + ' · <span style="color:#10b981;">■</span> ' + (zh ? "有框" : "Có khung") + "</span>",
+      "  </div>",
+      '  <div id="__fc_bs_grid__" style="display:grid;grid-template-columns:repeat(10,1fr);gap:4px;"></div>',
+      "</div>",
+
+      '<div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;">',
+      '  <button type="button" id="__fc_bs_cancel__" style="padding:7px 12px;border-radius:8px;border:1px solid rgba(148,163,184,0.3);background:rgba(30,41,59,0.9);color:#cbd5e1;font-size:12px;font-weight:600;cursor:pointer;">' + (zh ? "关闭 (Esc)" : "Đóng (Esc)") + "</button>",
+      '  <button type="button" id="__fc_bs_run__" style="padding:7px 14px;border-radius:8px;border:none;background:linear-gradient(135deg,#0284c7,#2563eb);color:#ffffff;font-size:12px;font-weight:700;cursor:pointer;"></button>',
+      "</div>"
+    ].join("");
+    wrap.innerHTML = html;
+    document.body.appendChild(wrap);
+
+    var btnFront = wrap.querySelector("#__fc_bs_dir_front__");
+    var btnBack = wrap.querySelector("#__fc_bs_dir_back__");
+    var inpFrom = wrap.querySelector("#__fc_bs_from__");
+    var inpTo = wrap.querySelector("#__fc_bs_to__");
+    var gridEl = wrap.querySelector("#__fc_bs_grid__");
+    var btnRun = wrap.querySelector("#__fc_bs_run__");
+    btnFront.textContent = dirFrontLabel;
+    btnBack.textContent = dirBackLabel;
+
+    function syncInputsFromSet() {
+      var arr = Array.from(selectedSet).sort(function (a, b) { return a - b; });
+      if (arr.length) {
+        inpFrom.value = String(arr[0] + 1);
+        inpTo.value = String(arr[arr.length - 1] + 1);
+      } else {
+        inpFrom.value = "";
+        inpTo.value = "";
+      }
+    }
+
+    function updateDirectionButtons() {
+      var isFront = currentDirection === "front";
+      btnFront.style.background = isFront ? "rgba(14,165,233,0.28)" : "rgba(30,41,59,0.75)";
+      btnFront.style.borderColor = isFront ? "#38bdf8" : "rgba(148,163,184,0.28)";
+      btnFront.style.color = isFront ? "#e0f2fe" : "#94a3b8";
+      btnBack.style.background = !isFront ? "rgba(14,165,233,0.28)" : "rgba(30,41,59,0.75)";
+      btnBack.style.borderColor = !isFront ? "#38bdf8" : "rgba(148,163,184,0.28)";
+      btnBack.style.color = !isFront ? "#e0f2fe" : "#94a3b8";
+    }
+
+    function renderGrid() {
+      gridEl.innerHTML = "";
+      for (var f = 0; f < totalFrames; f++) {
+        var hasBox = existingSet.has(f);
+        var isSel = selectedSet.has(f);
+        var isCur = f === origFrame;
+        var cell = document.createElement("button");
+        cell.type = "button";
+        cell.textContent = String(f + 1);
+        cell.disabled = !hasBox;
+        cell.style.cssText = [
+          "height:26px",
+          "border-radius:6px",
+          "font-size:11px",
+          "font-weight:700",
+          "padding:0",
+          hasBox ? "cursor:pointer" : "cursor:not-allowed",
+          isSel
+            ? "background:#0284c7;color:#ffffff;border:1.5px solid " + (isCur ? "#fde047" : "#38bdf8")
+            : (hasBox
+                ? "background:rgba(16,185,129,0.22);color:#a7f3d0;border:1px solid " + (isCur ? "#fde047" : "rgba(16,185,129,0.45)")
+                : "background:rgba(30,41,59,0.35);color:#475569;border:1px solid rgba(71,85,105,0.2)")
+        ].join(";");
+        if (hasBox) {
+          (function (frameIdx) {
+            cell.addEventListener("click", function (ev) {
+              if (ev.shiftKey && lastClickedCell !== null) {
+                var lo = Math.min(lastClickedCell, frameIdx);
+                var hi = Math.max(lastClickedCell, frameIdx);
+                for (var r = lo; r <= hi; r++) {
+                  if (existingSet.has(r)) selectedSet.add(r);
+                }
+              } else {
+                if (selectedSet.has(frameIdx)) selectedSet.delete(frameIdx);
+                else selectedSet.add(frameIdx);
+              }
+              lastClickedCell = frameIdx;
+              syncInputsFromSet();
+              renderGrid();
+            });
+          })(f);
+        }
+        gridEl.appendChild(cell);
+      }
+      var count = selectedSet.size;
+      btnRun.disabled = count === 0;
+      btnRun.style.opacity = count === 0 ? "0.45" : "1";
+      btnRun.textContent = zh
+        ? ("贴边 " + count + " 帧 (Enter)")
+        : ("Kéo sát " + count + " frame (Enter)");
+    }
+
+    function applyRangeFromInputs() {
+      var a = parseInt(inpFrom.value, 10);
+      var b = parseInt(inpTo.value, 10);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+      var lo = Math.max(0, Math.min(a, b) - 1);
+      var hi = Math.min(totalFrames - 1, Math.max(a, b) - 1);
+      selectedSet.clear();
+      for (var f = lo; f <= hi; f++) {
+        if (existingSet.has(f)) selectedSet.add(f);
+      }
+      renderGrid();
+    }
+
+    function executeRun() {
+      var list = Array.from(selectedSet).sort(function (a, b) { return a - b; });
+      if (!list.length) return;
+      var dirToRun = currentDirection;
+      closeBatchSnapPopup();
+      runBatchSnapAllFrames(li, selId, origFrame, dirToRun, viewGroup, nbMode, list);
+    }
+
+    wrap.__fcSetDirection = function (nextDir) {
+      currentDirection = nextDir === "back" ? "back" : "front";
+      updateDirectionButtons();
+    };
+
+    btnFront.addEventListener("click", function () { wrap.__fcSetDirection("front"); });
+    btnBack.addEventListener("click", function () { wrap.__fcSetDirection("back"); });
+    inpFrom.addEventListener("input", applyRangeFromInputs);
+    inpTo.addEventListener("input", applyRangeFromInputs);
+    wrap.querySelector("#__fc_bs_q_fromcur__").addEventListener("click", function () {
+      selectedSet.clear();
+      for (var i = 0; i < existingFrames.length; i++) {
+        if (existingFrames[i] >= origFrame) selectedSet.add(existingFrames[i]);
+      }
+      syncInputsFromSet();
+      renderGrid();
+    });
+    wrap.querySelector("#__fc_bs_q_all__").addEventListener("click", function () {
+      selectedSet.clear();
+      for (var i = 0; i < existingFrames.length; i++) selectedSet.add(existingFrames[i]);
+      syncInputsFromSet();
+      renderGrid();
+    });
+    wrap.querySelector("#__fc_bs_q_clear__").addEventListener("click", function () {
+      selectedSet.clear();
+      syncInputsFromSet();
+      renderGrid();
+    });
+    wrap.querySelector("#__fc_bs_close__").addEventListener("click", closeBatchSnapPopup);
+    wrap.querySelector("#__fc_bs_cancel__").addEventListener("click", closeBatchSnapPopup);
+    btnRun.addEventListener("click", executeRun);
+
+    function onPopupKey(ev) {
+      if (!document.getElementById("__fc_batch_snap_popup__")) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeBatchSnapPopup();
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        executeRun();
+      }
+    }
+    window.addEventListener("keydown", onPopupKey, true);
+    batchSnapPopupCleanup = function () {
+      window.removeEventListener("keydown", onPopupKey, true);
+    };
+
+    syncInputsFromSet();
+    updateDirectionButtons();
+    renderGrid();
+  }
+
+  function fitSelectedCubeLength(direction, forceBottom, allFrames) {
     var li = window.lidarInstances;
     if (!li || !li.instancesTree || typeof li.updateCube !== "function") {
       showToast("Không tìm thấy lidarInstances!", true);
@@ -792,120 +1386,29 @@
 
     var hoveredView = detectHoveredView();
     var viewGroup = hoveredView === "FRONT" ? "FRONT" : (hoveredView === "TOP" ? "TOP" : "SIDE");
-    var isFrontOrLeft = direction === "front";
+    var nbMode = getNbSnapMode();
+
+    if (allFrames && direction !== "vertical") {
+      if (batchSnapState.active) {
+        batchSnapState.cancelled = true;
+        showToast(isZhUi() ? "已停止批量贴边" : "Đã dừng kéo sát hàng loạt");
+        return;
+      }
+      openBatchSnapPopup(li, selId, curFrame, direction, viewGroup, nbMode);
+      return;
+    }
 
     var zh = isZhUi();
-    var nbMode = getNbSnapMode();
-    if (viewGroup === "TOP" && direction !== "vertical") {
-      if (fitBoth) {
-        // Shift + N / B in TOP view: straighten yaw along main flank, then fit BOTH left & right flanks
-        var alignedBase = cube;
-        var topAlign = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
-        if (topAlign && !topAlign.unchanged) {
-          alignedBase = Object.assign({}, cube, {
-            position: topAlign.position,
-            rotation: topAlign.rotation
-          });
-        }
-        var bothW = computeFitLengthLocal(alignedBase, pcPos.array, "fit-width-both", { widthStrategy: nbMode });
-        if (!bothW) {
-          showToast(zh ? "两侧点云不足，无法同时贴齐左右！" : "Không đủ điểm ảnh 2 bên hông để khít cả 2 bên!", true);
-          return;
-        }
-        var prevTopBothSnap = cloneCubeSnapshot(cube);
-        var nextRot = alignedBase.rotation || cube.rotation;
-        var nextTopBothCube = Object.assign({}, cube, {
-          position: bothW.position,
-          rotation: nextRot,
-          quaternion: eulerXYZToQuaternion(nextRot.x || 0, nextRot.y || 0, nextRot.z || 0)
-        });
-        li.updateCube(nextTopBothCube);
-        pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevTopBothSnap, afterPos: bothW.position, afterRot: nextRot }]);
-        var topBothTag = nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] ");
-        showToast(topBothTag + (zh ? "[顶视图] 已居中贴齐两侧 #" : "[TOP] Đã căn sát đều 2 bên hông #") + (cube.number != null ? cube.number : selId) + " (" + bothW.pointCount + (zh ? " 点)" : " điểm)"));
-        return;
-      }
-      var topRes = computeTopFlankAlignLocal(cube, pcPos.array, isFrontOrLeft ? -1 : 1, { widthStrategy: nbMode });
-      if (!topRes) {
-        showToast(zh ? "目标区域内点云数量不足，无法对齐！" : "Không đủ điểm ảnh trong vùng xe để căn sát!", true);
-        return;
-      }
-      if (topRes.unchanged) return;
-      var prevTopSnap = cloneCubeSnapshot(cube);
-      var nextTopCube = Object.assign({}, cube, {
-        position: topRes.position,
-        rotation: topRes.rotation,
-        quaternion: eulerXYZToQuaternion(topRes.rotation.x, topRes.rotation.y, topRes.rotation.z)
-      });
-      li.updateCube(nextTopCube);
-      pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevTopSnap, afterPos: topRes.position, afterRot: topRes.rotation }]);
-      var sideTxt = topRes.side === 1
-        ? (zh ? "右侧" : "hông Phải")
-        : (zh ? "左侧" : "hông Trái");
-      var topLabel = zh
-        ? ("[顶视图] 已拉直并贴齐" + sideTxt + " #")
-        : ("[TOP] Đã căn thẳng & sát " + sideTxt + " #");
-      var topTag = nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] ");
-      showToast(topTag + topLabel + (cube.number != null ? cube.number : selId) + " (" + topRes.pointCount + (zh ? " 点)" : " điểm)"));
+    var res = applySingleFrameSnap(li, selId, curFrame, direction, viewGroup, nbMode, forceBottom);
+    if (!res || res.error === "few-points") {
+      showToast(zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!", true);
       return;
     }
-
-    var mode;
-    var toastLabel;
-    if (direction === "vertical") {
-      var useBottom = Boolean(forceBottom) || (
-        lastMKeyState.selId === selId &&
-        lastMKeyState.frame === curFrame &&
-        lastMKeyState.mode === "slide-top"
-      );
-      mode = useBottom ? "slide-bottom" : "slide-top";
-      lastMKeyState = { selId: selId, frame: curFrame, mode: mode };
-      toastLabel = useBottom
-        ? (zh ? "[底] 已贴齐车轮 #" : "[BOTTOM] Đã kéo sát bánh xe #")
-        : (zh ? "[顶] 已贴齐车顶 #" : "[TOP] Đã kéo sát nóc xe #");
-    } else if (viewGroup === "FRONT") {
-      if (fitBoth) {
-        mode = "fit-width-both";
-        toastLabel = zh ? "[前视图] 已居中贴齐两侧 #" : "[FRONT] Đã căn sát đều 2 bên hông #";
-      } else {
-        mode = isFrontOrLeft ? "slide-left" : "slide-right";
-        toastLabel = isFrontOrLeft
-          ? (zh ? "[前视图] 已贴齐左侧 #" : "[FRONT] Đã kéo sát mép Trái #")
-          : (zh ? "[前视图] 已贴齐右侧 #" : "[FRONT] Đã kéo sát mép Phải #");
-      }
-    } else {
-      if (fitBoth) {
-        mode = "center-length-both";
-        toastLabel = zh ? "[侧视图] 已居中贴齐前后 #" : "[SIDE] Đã căn sát đều Đầu & Đuôi #";
-      } else {
-        mode = isFrontOrLeft ? "slide-front" : "slide-back";
-        toastLabel = isFrontOrLeft
-          ? (zh ? "[侧视图] 已贴齐车头 #" : "[SIDE] Đã kéo sát Đầu xe #")
-          : (zh ? "[侧视图] 已贴齐车尾 #" : "[SIDE] Đã kéo sát Đuôi xe #");
-      }
+    if (res.unchanged) return;
+    if (res.ok) {
+      pushSnapUndo([res.undoEntry]);
+      showToast(res.modeTag + res.toastLabel + (cube.number != null ? cube.number : selId) + " (" + res.pointCount + (zh ? " 点)" : " điểm)"));
     }
-
-    var modeTag = (viewGroup === "FRONT" && direction !== "vertical")
-      ? (nbMode === "raw" ? (zh ? "[原始] " : "[Đời đầu] ") : (zh ? "[滤波] " : "[Lọc nhiễu] "))
-      : "";
-    var res = computeFitLengthLocal(cube, pcPos.array, mode, { widthStrategy: nbMode });
-    if (!res) {
-      showToast(
-        fitBoth
-          ? (zh ? "两侧点云不足，无法同时贴齐！" : "Không đủ điểm ảnh cả 2 bên để căn đều!")
-          : (zh ? "目标区域内点云数量不足，无法贴边！" : "Không đủ điểm ảnh trong vùng xe để kéo sát!"),
-        true
-      );
-      return;
-    }
-
-    var prevSlideSnap = cloneCubeSnapshot(cube);
-    var nextCube = Object.assign({}, cube, {
-      position: res.position
-    });
-    li.updateCube(nextCube);
-    pushSnapUndo([{ id: selId, frameNum: curFrame, prevCube: prevSlideSnap, afterPos: res.position, afterRot: cube.rotation }]);
-    showToast(modeTag + toastLabel + (cube.number != null ? cube.number : selId) + " (" + res.pointCount + (zh ? " 点)" : " điểm)"));
   }
 
   var NB_MODE_STORAGE_KEY = "fc_nb_snap_mode";
@@ -2440,6 +2943,13 @@
 
   window.addEventListener("keydown", function (ev) {
     if (!ev || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (batchSnapState.active && (ev.code === "Escape" || ev.key === "Escape")) {
+      batchSnapState.cancelled = true;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      return;
+    }
     var isShiftTab = Boolean(ev.shiftKey) && (ev.code === "Tab" || ev.key === "Tab");
     if (!isShiftTab && isEditableTarget(ev.target)) return;
 

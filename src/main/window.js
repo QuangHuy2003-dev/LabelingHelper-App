@@ -28,22 +28,44 @@ let lastUpdaterStatus = null;
 function layoutWindow(ctx) {
   if (!ctx || !ctx.mainWindow || ctx.mainWindow.isDestroyed()) return;
   const [width, height] = ctx.mainWindow.getContentSize();
+  if (width <= 0 || height <= 0) return;
   const full = ctx.isHtmlFullscreen || ctx.isWinFullscreen;
   const barH = full ? 0 : TOOLBAR_HEIGHT;
   const panelW = (ctx.sidePanelOpen && !full) ? SIDEPANEL_WIDTH : 0;
+  const contentW = Math.max(0, width - panelW);
   const contentH = Math.max(0, height - barH);
 
-  ctx.toolbarView.setBounds({ x: 0, y: 0, width: full ? 0 : width, height: barH });
+  if (isViewAlive(ctx.toolbarView)) {
+    ctx.toolbarView.setBounds({ x: 0, y: 0, width: full ? 0 : width, height: barH });
+    if (typeof ctx.toolbarView.setVisible === "function") {
+      ctx.toolbarView.setVisible(!full);
+    }
+  }
   for (const tab of ctx.tabs) {
     if (isViewAlive(tab.webView)) {
       const isActive = tab.id === ctx.activeTabId;
-      tab.webView.setBounds({ x: 0, y: barH, width: Math.max(0, width - panelW), height: contentH });
+      if (isActive) {
+        tab.webView.setBounds({ x: 0, y: barH, width: contentW, height: contentH });
+      }
       tab.webView.setVisible(isActive);
     }
   }
-  ctx.sidePanelView.setBounds({ x: Math.max(0, width - panelW), y: barH, width: panelW, height: contentH });
-  if (typeof ctx.sidePanelView.setVisible === "function") {
-    ctx.sidePanelView.setVisible(panelW > 0);
+  if (isViewAlive(ctx.sidePanelView)) {
+    ctx.sidePanelView.setBounds({ x: contentW, y: barH, width: panelW, height: contentH });
+    if (typeof ctx.sidePanelView.setVisible === "function") {
+      ctx.sidePanelView.setVisible(panelW > 0);
+    }
+  }
+}
+
+function scheduleRelayout(ctx) {
+  layoutWindow(ctx);
+  setTimeout(() => layoutWindow(ctx), 80);
+}
+
+function relayoutAllWindows() {
+  for (const ctx of windows) {
+    scheduleRelayout(ctx);
   }
 }
 
@@ -195,7 +217,7 @@ function createTab(ctx, opts = {}) {
       contextIsolation: true,
       nodeIntegration: false,
       nodeIntegrationInSubFrames: true,
-      backgroundThrottling: false
+      backgroundThrottling: true
     }
   });
 
@@ -334,8 +356,15 @@ function createMainWindow(opts = {}) {
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    backgroundColor: "#14161a",
+    autoHideMenuBar: true,
     title: incognito ? "Labeling Helper — Cửa sổ Ẩn danh" : "Labeling Helper Desktop"
   });
+  if (process.platform === "win32") {
+    try {
+      mainWindow.setMenuBarVisibility(false);
+    } catch {}
+  }
 
   const toolbarView = new WebContentsView({
     webPreferences: {
@@ -392,13 +421,17 @@ function createMainWindow(opts = {}) {
   wcToCtx.set(sidePanelView.webContents.id, ctx);
 
   mainWindow.on("resize", () => layoutWindow(ctx));
+  mainWindow.on("maximize", () => scheduleRelayout(ctx));
+  mainWindow.on("unmaximize", () => scheduleRelayout(ctx));
+  mainWindow.on("restore", () => scheduleRelayout(ctx));
+  mainWindow.on("show", () => scheduleRelayout(ctx));
   mainWindow.on("enter-full-screen", () => {
     ctx.isWinFullscreen = true;
-    layoutWindow(ctx);
+    scheduleRelayout(ctx);
   });
   mainWindow.on("leave-full-screen", () => {
     ctx.isWinFullscreen = false;
-    layoutWindow(ctx);
+    scheduleRelayout(ctx);
   });
 
   toolbarView.webContents.on("did-finish-load", () => {
@@ -707,5 +740,6 @@ module.exports = {
   closeTab,
   closeSelfTab,
   pushCameraState,
-  getCameraSnapshot
+  getCameraSnapshot,
+  relayoutAllWindows
 };
